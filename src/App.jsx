@@ -1776,18 +1776,16 @@ const SEG_COLUMNAS_LEADS = [
   {
     key: "campania",
     header: "Campaña / creativo",
+    // Campaña y creativo completos (sin recortar): el texto se parte en
+    // varias líneas para que se pueda leer el nombre entero en la reunión.
     render: (r) =>
       r.campania === "Sin UTM" ? (
         <span style={{ color: COLORS.muted }}>Sin UTM</span>
       ) : (
-        <div>
-          <SegTexto max={200}>{r.campania}</SegTexto>
+        <div style={{ whiteSpace: "normal", overflowWrap: "anywhere", minWidth: 240, maxWidth: 340, lineHeight: 1.35 }}>
+          <div>{r.campania}</div>
           {isFilled(r.utmContent) && (
-            <div>
-              <SegTexto max={200} muted>
-                {r.utmContent}
-              </SegTexto>
-            </div>
+            <div style={{ color: COLORS.muted, fontSize: 12.5, marginTop: 3 }}>{r.utmContent}</div>
           )}
         </div>
       ),
@@ -1905,7 +1903,7 @@ function SeguimientoSemanal({ leads }) {
     <div>
       <div style={{ color: COLORS.muted, fontSize: 12, marginBottom: 14 }}>
         Vista para la reunión semanal. Usa su propio selector de semana (lunes a domingo, por fecha de entrada del
-        lead) y no se acota al filtro de fecha de arriba. Los leads de Adán Cortés están aparte, en el backlog
+        lead). Los leads de Adán Cortés están aparte, en el backlog
         histórico al final.
       </div>
 
@@ -3686,6 +3684,7 @@ export default function App() {
 
           {status === "ready" && (
             <>
+              {tab !== "seguimiento" && (
               <DateRangeFilter
                 preset={datePreset}
                 onPresetChange={(p) => {
@@ -3705,6 +3704,7 @@ export default function App() {
                 rangeEnd={rangeEnd}
                 granularity={granularityAuto}
               />
+              )}
 
               {tab === "resumen" && (
                 <ResumenEjecutivo
