@@ -350,6 +350,22 @@ function processZohoLeads(rows) {
     const campaniaFinal = isFilled(campania) ? campania : "Sin UTM";
     const utmContent = pick(r, ["utm_content"]) || "";
 
+    // Para la vista de Seguimiento Semanal: todas las citas registradas (con
+    // hora si el Sheet la trae), notas y origen del lead.
+    const citas = [
+      ["Fecha/hora de MiniCOD", "Mini-COD"],
+      ["Fecha/hora COD Luisa", "COD Luisa"],
+      ["Fecha/hora COD Víctor", "COD Víctor"],
+      ["Fecha/hora cita de diagnóstico", "Diagnóstico"],
+      ["Fecha/hora sesión seguimiento", "Sesión de seguimiento"],
+      ["Fecha/hora sesión de prueba", "Sesión de prueba"],
+      ["Fecha/hora sesión de prueba Luisa", "Sesión de prueba Luisa"],
+      ["Fecha/hora sesión con Víctor", "Sesión con Víctor"],
+      ["Fecha/hora sesión de venta", "Sesión de venta"],
+    ]
+      .map(([col, label]) => ({ label, fecha: parseDMYHora(pick(r, [col])) }))
+      .filter((c) => c.fecha);
+
     out.push({
       id: idRegistro,
       nombre: pick(r, ["Nombre completo"]) || "",
@@ -376,6 +392,11 @@ function processZohoLeads(rows) {
       esAdan,
       campania: campaniaFinal,
       utmContent,
+      citas,
+      fuenteConvertido: pick(r, ["Fuente de Sospechoso (Sospechosos convertidos)"]) || "",
+      utmSource: pick(r, ["utm_source (Sospechosos convertidos)", "utm_source"]) || "",
+      notas: pick(r, ["Notas iniciales"]) || pick(r, ["Notas iniciales (Sospechosos convertidos)"]) || "",
+      responsable: pick(r, ["RESPONSABLE LEAD"]) || "",
     });
   }
   return out;
@@ -1577,6 +1598,458 @@ function SeguimientoFinal({ leads }) {
         rows={sfLeads}
         rowStyle={(r) => (r.dias !== null && r.dias === sfLeads[0]?.dias && r.dias > THRESHOLDS.diasSF.yellow ? { background: "#FBE7EB" } : {})}
       />
+      <SourceNote>{SOURCE_ZOHO}</SourceNote>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------
+   VISTA: SEGUIMIENTO SEMANAL DE LEADS (reunión de los martes)
+   -------------------------------------------------------------------------
+   Criterios confirmados por Andrei (08-dic-2026):
+   - Semana de LUNES a DOMINGO, por fecha de entrada (columna K). Por defecto
+     se muestra la última semana cerrada (la que se revisa el martes) y abajo
+     un bloque con la semana en curso (lunes a hoy).
+   - Semáforo de leads sin contacto: verde ≤2 días, amarillo 3–7, rojo >7.
+   - Los leads de Adán Cortés van aparte como "backlog histórico" y no cuentan
+     en KPIs ni cohortes.
+   - Si un lead tiene cualquier fecha de cita pero su fase sigue en
+     "Identificación de sospechoso", cuenta como contactado y se marca como
+     "Actualizar fase" (pendiente de limpieza en ZOHO).
+   - Los días se cuentan en días calendario: el Sheet guarda la fecha de
+     entrada sin hora.
+   ------------------------------------------------------------------------- */
+
+const SEG_SEMAFORO = { verdeMax: 2, amarilloMax: 7 };
+const SEG_SEMANAS_COHORTE = 6;
+const SEG_DIAS_AGENDA = 7;
+const SEG_FASES_PAUSA = ["en pausa", "marketing"];
+
+// Igual que parseDMY pero conserva la hora si viene ("4/08/2026 1:00 PM",
+// "9/12/2026 16:00:00"). Se usa para las citas, donde la hora sí importa.
+function parseDMYHora(str) {
+  if (!isFilled(str)) return null;
+  const s = String(str).trim();
+  const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap])?\.?\s*m?\.?)?/i);
+  if (!m) return null;
+  let y = parseInt(m[3], 10);
+  if (y < 100) y += 2000;
+  let h = m[4] ? parseInt(m[4], 10) : 0;
+  const ap = (m[6] || "").toLowerCase();
+  if (ap === "p" && h < 12) h += 12;
+  if (ap === "a" && h === 12) h = 0;
+  const dt = new Date(y, parseInt(m[2], 10) - 1, parseInt(m[1], 10), h, m[5] ? parseInt(m[5], 10) : 0);
+  return isNaN(dt.getTime()) ? null : dt;
+}
+
+function segInicioDia(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+function segLunesDe(d) {
+  const x = segInicioDia(d);
+  x.setDate(x.getDate() - ((x.getDay() + 6) % 7));
+  return x;
+}
+function segSumarDias(d, n) {
+  const x = new Date(d);
+  x.setDate(x.getDate() + n);
+  return x;
+}
+function segDiasCalendario(a, b) {
+  return Math.round((segInicioDia(b) - segInicioDia(a)) / 86400000);
+}
+function segFmtFecha(d, conHora = false) {
+  if (!d) return "—";
+  const f = d.toLocaleDateString("es-MX", { day: "numeric", month: "short" });
+  if (!conHora || (d.getHours() === 0 && d.getMinutes() === 0)) return f;
+  return `${f} ${d.toLocaleTimeString("es-MX", { hour: "numeric", minute: "2-digit" })}`;
+}
+function segFmtRango(ini, fin) {
+  return `${segFmtFecha(ini)} – ${segFmtFecha(fin)}`;
+}
+
+// Estado de seguimiento de un lead (regla acumulativa: cualquier cita
+// registrada prueba contacto, aunque la fase no se haya movido).
+function segEstado(l, hoy) {
+  let estado;
+  if (l.programaAceptado) estado = "ganado";
+  else if (l.faseNorm === "programa rechazado") estado = "rechazado";
+  else if (SEG_FASES_PAUSA.includes(l.faseNorm)) estado = "pausa";
+  else if (l.noContactado) estado = l.citas.length ? "fase_sin_actualizar" : "sin_contacto";
+  else estado = "avance";
+  const dias = l.horaCreacion ? segDiasCalendario(l.horaCreacion, hoy) : null;
+  let semaforoSC = null;
+  if (estado === "sin_contacto" && dias !== null) {
+    semaforoSC = dias <= SEG_SEMAFORO.verdeMax ? "verde" : dias <= SEG_SEMAFORO.amarilloMax ? "amarillo" : "rojo";
+  }
+  const hoy0 = segInicioDia(hoy);
+  const futuras = l.citas.filter((c) => c.fecha >= hoy0).sort((a, b) => a.fecha - b.fecha);
+  const pasadas = l.citas.filter((c) => c.fecha < hoy0).sort((a, b) => b.fecha - a.fecha);
+  return { ...l, estado, dias, semaforoSC, proximaCita: futuras[0] || null, ultimaCita: pasadas[0] || null };
+}
+
+const SEG_PRIORIDAD = { fase_sin_actualizar: 0, sin_contacto: 1, avance: 2, ganado: 3, pausa: 4, rechazado: 5 };
+const SEG_PRIO_SEMAFORO = { rojo: 0, amarillo: 1, verde: 2 };
+function segOrdenar(a, b) {
+  return (
+    SEG_PRIORIDAD[a.estado] - SEG_PRIORIDAD[b.estado] ||
+    (SEG_PRIO_SEMAFORO[a.semaforoSC] ?? 9) - (SEG_PRIO_SEMAFORO[b.semaforoSC] ?? 9) ||
+    a.horaCreacion - b.horaCreacion
+  );
+}
+
+function SegEstadoPill({ lead }) {
+  switch (lead.estado) {
+    case "sin_contacto": {
+      const color =
+        lead.semaforoSC === "rojo" ? COLORS.red : lead.semaforoSC === "amarillo" ? COLORS.yellow : COLORS.green;
+      const txt = lead.semaforoSC === "verde" ? "En tiempo" : "Sin contacto";
+      return <Pill color={color}>{txt}</Pill>;
+    }
+    case "fase_sin_actualizar":
+      return <Pill color={COLORS.yellow}>Actualizar fase</Pill>;
+    case "avance":
+      return <Pill color={COLORS.green}>Con avance</Pill>;
+    case "ganado":
+      return <Pill color={COLORS.green}>Aceptado</Pill>;
+    case "pausa":
+      return <Pill>En pausa</Pill>;
+    default:
+      return <Pill>Rechazado</Pill>;
+  }
+}
+
+function SegTexto({ children, max = 220, muted = false }) {
+  const txt = isFilled(children) ? String(children) : "—";
+  return (
+    <span
+      title={txt}
+      style={{
+        display: "inline-block",
+        maxWidth: max,
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        verticalAlign: "bottom",
+        color: muted ? COLORS.muted : COLORS.text,
+        fontSize: muted ? 12.5 : 14,
+      }}
+    >
+      {txt}
+    </span>
+  );
+}
+
+function segCitaTexto(l) {
+  if (l.proximaCita) return `Próx.: ${l.proximaCita.label} ${segFmtFecha(l.proximaCita.fecha, true)}`;
+  if (l.ultimaCita) return `${l.ultimaCita.label} ${segFmtFecha(l.ultimaCita.fecha, true)}`;
+  return "—";
+}
+
+const SEG_COLUMNAS_LEADS = [
+  {
+    key: "nombre",
+    header: "Lead",
+    render: (r) => (
+      <div>
+        <SegTexto max={210}>{r.nombre}</SegTexto>
+        {isFilled(r.notas) && (
+          <div>
+            <SegTexto max={210} muted>
+              {r.notas}
+            </SegTexto>
+          </div>
+        )}
+      </div>
+    ),
+  },
+  { key: "horaCreacion", header: "Entrada", render: (r) => segFmtFecha(r.horaCreacion) },
+  {
+    key: "fuente",
+    header: "Fuente",
+    render: (r) => (
+      <div>
+        <div>{r.fuenteConvertido || r.fuente || "—"}</div>
+        {isFilled(r.utmSource) && <SegTexto muted>{r.utmSource}</SegTexto>}
+      </div>
+    ),
+  },
+  {
+    key: "campania",
+    header: "Campaña / creativo",
+    // Campaña y creativo completos (sin recortar): el texto se parte en
+    // varias líneas para que se pueda leer el nombre entero en la reunión.
+    render: (r) =>
+      r.campania === "Sin UTM" ? (
+        <span style={{ color: COLORS.muted }}>Sin UTM</span>
+      ) : (
+        <div style={{ whiteSpace: "normal", overflowWrap: "anywhere", minWidth: 240, maxWidth: 340, lineHeight: 1.35 }}>
+          <div>{r.campania}</div>
+          {isFilled(r.utmContent) && (
+            <div style={{ color: COLORS.muted, fontSize: 12.5, marginTop: 3 }}>{r.utmContent}</div>
+          )}
+        </div>
+      ),
+  },
+  {
+    key: "fase",
+    header: "Fase / cita",
+    render: (r) => (
+      <div>
+        <SegTexto max={190}>{r.fase}</SegTexto>
+        <div>
+          <SegTexto max={190} muted>
+            {segCitaTexto(r)}
+          </SegTexto>
+        </div>
+      </div>
+    ),
+  },
+  { key: "dias", header: "Días", align: "right", render: (r) => r.dias ?? "—" },
+  { key: "estado", header: "Estado", render: (r) => <SegEstadoPill lead={r} /> },
+];
+
+function SeguimientoSemanal({ leads }) {
+  const hoy = useMemo(() => new Date(), []);
+  const lunesActual = segLunesDe(hoy);
+  const opcionesSemana = useMemo(() => {
+    const out = [];
+    for (let i = 1; i <= 12; i++) {
+      const ini = segSumarDias(lunesActual, -7 * i);
+      out.push({ value: String(i), ini, label: `${segFmtRango(ini, segSumarDias(ini, 6))}${i === 1 ? " (última cerrada)" : ""}` });
+    }
+    return out;
+  }, [lunesActual.getTime()]);
+  const [semanaSel, setSemanaSel] = useState("1");
+  const [responsable, setResponsable] = useState("todos");
+
+  const todos = useMemo(() => leads.filter((l) => l.horaCreacion).map((l) => segEstado(l, hoy)), [leads, hoy]);
+  const responsables = useMemo(
+    () => [...new Set(todos.map((l) => l.responsable).filter(isFilled))].sort(),
+    [todos]
+  );
+  const activos = todos.filter((l) => !l.esAdan && (responsable === "todos" || l.responsable === responsable));
+
+  const ini = opcionesSemana.find((o) => o.value === semanaSel).ini;
+  const fin = segSumarDias(ini, 7);
+  const enRango = (a, b) => activos.filter((l) => l.horaCreacion >= a && l.horaCreacion < b);
+  const semana = enRango(ini, fin).sort(segOrdenar);
+  const enCurso = enRango(lunesActual, segSumarDias(lunesActual, 7)).sort(segOrdenar);
+
+  const cuenta = (arr, e) => arr.filter((l) => l.estado === e).length;
+  const conAvance = (arr) => arr.filter((l) => ["avance", "fase_sin_actualizar", "ganado"].includes(l.estado)).length;
+
+  const previas = [];
+  for (let i = 1; i <= SEG_SEMANAS_COHORTE; i++) {
+    const a = segSumarDias(ini, -7 * i);
+    previas.push(enRango(a, segSumarDias(a, 7)).length);
+  }
+  const promedioPrevio = previas.reduce((s, n) => s + n, 0) / previas.length;
+
+  const sinContacto = semana.filter((l) => l.estado === "sin_contacto");
+  const amarillos = sinContacto.filter((l) => l.semaforoSC === "amarillo").length;
+  const rojos = sinContacto.filter((l) => l.semaforoSC === "rojo").length;
+  const faseSinAct = cuenta(semana, "fase_sin_actualizar");
+  const avance = conAvance(semana);
+  const pctAvance = semana.length ? Math.round((100 * avance) / semana.length) : 0;
+
+  const cohortes = [];
+  for (let i = 0; i < SEG_SEMANAS_COHORTE; i++) {
+    const a = segSumarDias(ini, -7 * i);
+    const c = enRango(a, segSumarDias(a, 7));
+    cohortes.push({
+      semana: segFmtRango(a, segSumarDias(a, 6)),
+      total: c.length,
+      sinContacto: cuenta(c, "sin_contacto"),
+      faseSinActualizar: cuenta(c, "fase_sin_actualizar"),
+      avance: cuenta(c, "avance"),
+      ganado: cuenta(c, "ganado"),
+      cerrado: cuenta(c, "rechazado") + cuenta(c, "pausa"),
+    });
+  }
+
+  const hoy0 = segInicioDia(hoy);
+  const limiteAgenda = segSumarDias(hoy0, SEG_DIAS_AGENDA + 1);
+  const agenda = [];
+  activos.forEach((l) =>
+    l.citas.forEach((c) => {
+      if (c.fecha >= hoy0 && c.fecha < limiteAgenda) agenda.push({ ...c, lead: l });
+    })
+  );
+  agenda.sort((a, b) => a.fecha - b.fecha);
+
+  const pendientesFase = activos.filter((l) => l.estado === "fase_sin_actualizar").sort((a, b) => b.horaCreacion - a.horaCreacion);
+
+  const backlog = todos.filter((l) => l.esAdan);
+  const backlogPorFase = Object.entries(
+    backlog.reduce((acc, l) => ({ ...acc, [l.fase || "Sin fase"]: (acc[l.fase || "Sin fase"] || 0) + 1 }), {})
+  ).sort((a, b) => b[1] - a[1]);
+  const backlogSinContacto = cuenta(backlog, "sin_contacto");
+
+  const colorSinContacto = rojos ? COLORS.red : amarillos ? COLORS.yellow : undefined;
+  const pctCohorte = (n, t) => (t ? ` · ${Math.round((100 * n) / t)}%` : "");
+
+  const selectStyle = {
+    padding: "8px 10px",
+    borderRadius: 8,
+    border: `1px solid ${COLORS.border}`,
+    background: COLORS.bgCard,
+    color: COLORS.text,
+    fontFamily: FONT_BODY,
+    fontSize: 13,
+  };
+  const detailsSummary = { cursor: "pointer", fontWeight: 700, color: COLORS.navyDeep, fontSize: 14 };
+
+  return (
+    <div>
+      <div style={{ color: COLORS.muted, fontSize: 12, marginBottom: 14 }}>
+        Vista para la reunión semanal. Usa su propio selector de semana (lunes a domingo, por fecha de entrada del
+        lead). Los leads de Adán Cortés están aparte, en el backlog
+        histórico al final.
+      </div>
+
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center", marginBottom: 18 }}>
+        <label style={{ fontSize: 12.5, color: COLORS.muted }}>Semana</label>
+        <select value={semanaSel} onChange={(e) => setSemanaSel(e.target.value)} style={selectStyle}>
+          {opcionesSemana.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+        {responsables.length > 1 && (
+          <>
+            <label style={{ fontSize: 12.5, color: COLORS.muted, marginLeft: 8 }}>Responsable</label>
+            <select value={responsable} onChange={(e) => setResponsable(e.target.value)} style={selectStyle}>
+              <option value="todos">Todos</option>
+              {responsables.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+          </>
+        )}
+      </div>
+
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 14, marginBottom: 20 }}>
+        <KpiCard
+          label="Leads nuevos"
+          value={semana.length}
+          sub={`Promedio ${SEG_SEMANAS_COHORTE} semanas previas: ${promedioPrevio.toFixed(1)}`}
+        />
+        <KpiCard label="Con avance o cita" value={avance} sub={`${pctAvance}% de la semana`} />
+        <KpiCard
+          label="Sin contacto"
+          value={sinContacto.length}
+          sub={`${amarillos} en amarillo · ${rojos} en rojo`}
+          color={colorSinContacto}
+          highlight={!!colorSinContacto}
+        />
+        <KpiCard
+          label="Actualizar fase en ZOHO"
+          value={faseSinAct}
+          sub="Tienen cita pero siguen en Identificación"
+          color={faseSinAct ? COLORS.yellow : undefined}
+          highlight={faseSinAct > 0}
+        />
+        <KpiCard label={`Citas próximos ${SEG_DIAS_AGENDA} días`} value={agenda.length} />
+      </div>
+
+      <Card style={{ marginBottom: 20 }}>
+        <SectionLabel>Leads de la semana · {segFmtRango(ini, segSumarDias(ini, 6))}</SectionLabel>
+        <Table columns={SEG_COLUMNAS_LEADS} rows={semana} />
+        <div style={{ fontSize: 11.5, color: COLORS.muted, marginTop: 8 }}>
+          Semáforo de leads sin contacto: verde ≤{SEG_SEMAFORO.verdeMax} días · amarillo {SEG_SEMAFORO.verdeMax + 1}–
+          {SEG_SEMAFORO.amarilloMax} · rojo &gt;{SEG_SEMAFORO.amarilloMax}. Días calendario desde la entrada.
+        </div>
+      </Card>
+
+      {(
+        <Card style={{ marginBottom: 20 }}>
+          <SectionLabel>
+            Semana en curso · {segFmtRango(lunesActual, hoy)} ({enCurso.length} lead{enCurso.length === 1 ? "" : "s"})
+          </SectionLabel>
+          <Table columns={SEG_COLUMNAS_LEADS} rows={enCurso} />
+        </Card>
+      )}
+
+      <Card style={{ marginBottom: 20 }}>
+        <SectionLabel>Cómo van las cohortes · fase actual por semana de entrada</SectionLabel>
+        <Table
+          columns={[
+            { key: "semana", header: "Semana de entrada" },
+            { key: "total", header: "Leads", align: "right" },
+            {
+              key: "sinContacto",
+              header: "Sin contacto",
+              align: "right",
+              render: (r) => (
+                <span style={{ color: r.total && r.sinContacto / r.total > 0.7 ? COLORS.red : COLORS.text, fontWeight: 600 }}>
+                  {r.sinContacto}
+                  {pctCohorte(r.sinContacto, r.total)}
+                </span>
+              ),
+            },
+            { key: "faseSinActualizar", header: "Actualizar fase", align: "right" },
+            { key: "avance", header: "Con avance", align: "right" },
+            { key: "ganado", header: "Aceptado", align: "right" },
+            { key: "cerrado", header: "Rechazado / pausa", align: "right" },
+          ]}
+          rows={cohortes}
+          rowStyle={(r, i) => (i === 0 ? { fontWeight: 700 } : {})}
+        />
+      </Card>
+
+      <Card style={{ marginBottom: 20 }}>
+        <SectionLabel>Agenda · próximos {SEG_DIAS_AGENDA} días</SectionLabel>
+        <Table
+          columns={[
+            { key: "fecha", header: "Fecha", render: (r) => segFmtFecha(r.fecha, true) },
+            { key: "label", header: "Cita" },
+            { key: "lead", header: "Lead", render: (r) => <SegTexto>{r.lead.nombre}</SegTexto> },
+            { key: "fase", header: "Fase en ZOHO", render: (r) => <SegTexto>{r.lead.fase}</SegTexto> },
+            { key: "estado", header: "Estado", render: (r) => <SegEstadoPill lead={r.lead} /> },
+          ]}
+          rows={agenda}
+        />
+      </Card>
+
+      <Card style={{ marginBottom: 20 }}>
+        <details>
+          <summary style={detailsSummary}>
+            Limpieza de CRM: {pendientesFase.length} leads con cita registrada que siguen en "Identificación de
+            sospechoso"
+          </summary>
+          <div style={{ marginTop: 12 }}>
+            <Table columns={SEG_COLUMNAS_LEADS} rows={pendientesFase} />
+          </div>
+        </details>
+      </Card>
+
+      <Card style={{ marginBottom: 20, borderTop: `3px solid ${COLORS.muted}` }}>
+        <SectionLabel>Backlog histórico · Adán Cortés</SectionLabel>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 14, marginBottom: 14 }}>
+          <KpiCard label="Leads en backlog" value={backlog.length} />
+          <KpiCard
+            label="Nunca contactados"
+            value={backlogSinContacto}
+            sub={backlog.length ? `${Math.round((100 * backlogSinContacto) / backlog.length)}% del backlog` : null}
+          />
+        </div>
+        <div style={{ fontSize: 13, color: COLORS.muted, marginBottom: 12 }}>
+          {backlogPorFase.map(([f, n]) => `${f}: ${n}`).join(" · ")}
+        </div>
+        <details>
+          <summary style={detailsSummary}>Ver los {backlog.length} leads del backlog</summary>
+          <div style={{ marginTop: 12 }}>
+            <Table
+              columns={SEG_COLUMNAS_LEADS}
+              rows={[...backlog].sort((a, b) => b.horaCreacion - a.horaCreacion)}
+            />
+          </div>
+        </details>
+      </Card>
+
       <SourceNote>{SOURCE_ZOHO}</SourceNote>
     </div>
   );
@@ -3119,6 +3592,7 @@ export default function App() {
 
   const TABS = [
     { key: "resumen", label: "Resumen Ejecutivo" },
+    { key: "seguimiento", label: "Seguimiento Semanal" },
     { key: "evolucion", label: "Evolución" },
     { key: "metaAds", label: "Meta Ads" },
     { key: "pipelineMensual", label: granularityAuto === "mes" ? "Pipeline Mensual" : "Pipeline Semanal" },
@@ -3210,6 +3684,7 @@ export default function App() {
 
           {status === "ready" && (
             <>
+              {tab !== "seguimiento" && (
               <DateRangeFilter
                 preset={datePreset}
                 onPresetChange={(p) => {
@@ -3229,6 +3704,7 @@ export default function App() {
                 rangeEnd={rangeEnd}
                 granularity={granularityAuto}
               />
+              )}
 
               {tab === "resumen" && (
                 <ResumenEjecutivo
@@ -3269,6 +3745,7 @@ export default function App() {
               {tab === "semana" && <SemanaVsSemana weeklyAll={weeklyAllFull} />}
               {tab === "ops6" && <OpsSeisSemanas weeklyAll={weeklyAllFull} leads={leads} />}
               {tab === "sf" && <SeguimientoFinal leads={leads} />}
+              {tab === "seguimiento" && <SeguimientoSemanal leads={leads} />}
               {tab === "utm" && <CampanasUtm leads={filteredLeads} />}
               {tab === "costos" && <CostosPorEtapa leads={filteredLeads} investmentMeta={investmentMetaTotal} />}
               {tab === "velocidad" && <VelocidadPipeline leads={leads} />}
